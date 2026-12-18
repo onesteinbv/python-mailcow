@@ -6,6 +6,7 @@
 
 '''Utils for mailcow'''
 
+import copy
 import re
 import sys
 import logging
@@ -202,11 +203,17 @@ def getOpenApiParameters(data):
 
     if isinstance(data, list):
         for parameter in data:
-            if parameter['in'] == 'path':
-                arguments.update({
-                    parameter['name']: {
-                        'description': parameter['description'],
-                        'type': parameter['schema']['type']}})
+            # Parameters may be $ref objects in OpenAPI 3.1. Query parameter
+            # references are irrelevant to this URL/path argument builder and
+            # must not be treated as inline parameter definitions.
+            if not isinstance(parameter, dict) or \
+                    parameter.get('in') != 'path':
+                continue
+            parameter_schema = parameter.get('schema', {})
+            arguments.update({
+                parameter['name']: {
+                    'description': parameter.get('description'),
+                    'type': parameter_schema.get('type')}})
 
     if isinstance(data, str):
         # This type isn't 'boolean' on purpose. argparse will distinguish
@@ -218,28 +225,76 @@ def getOpenApiParameters(data):
     return arguments
 
 
-def getOpenApiProperties(schema):
-    '''Extract data from OpenApi that must be send via body.'''
-    properties = schema.get('properties', {})
+def resolveOpenApiSchema(schema, root_schema=None):
+    '''Resolve local references and merge allOf OpenAPI schemas.'''
+    if not isinstance(schema, dict):
+        return {}
+
+    resolved = {}
+    reference = schema.get('$ref')
+    if reference and root_schema and reference.startswith('#/'):
+        target = root_schema
+        for part in reference[2:].split('/'):
+            part = part.replace('~1', '/').replace('~0', '~')
+            target = target.get(part, {}) if isinstance(target, dict) else {}
+        resolved = resolveOpenApiSchema(target, root_schema)
+
+    for key, value in schema.items():
+        if key not in ('$ref', 'allOf'):
+            resolved[key] = copy.deepcopy(value)
+
+    for child in schema.get('allOf', []):
+        child = resolveOpenApiSchema(child, root_schema)
+        properties = resolved.get('properties', {}).copy()
+        properties.update(child.get('properties', {}))
+        required = list(resolved.get('required', []))
+        for name in child.get('required', []):
+            if name not in required:
+                required.append(name)
+        resolved.update(copy.deepcopy(child))
+        if properties:
+            resolved['properties'] = properties
+        if required:
+            resolved['required'] = required
+
+    return resolved
+
+
+def getOpenApiProperties(schema, root_schema=None):
+    '''Extract data from OpenApi that must be sent via body.'''
+    if not isinstance(schema, dict):
+        return {}
+
+    schema = resolveOpenApiSchema(schema, root_schema)
+    properties = {
+        name: resolveOpenApiSchema(value, root_schema)
+        for name, value in schema.get('properties', {}).items()
+    }
     items = schema.get('items')
-    attr = properties.get('attr')
 
-    # schema/items instead of schema/properties/items
-    # missing in delete/{alias,dkim}
-    if items:
-        properties.update({'items': schema['items']})
+    # Some request bodies are a choice between an array and a scalar. The CLI
+    # represents the array form as the repeatable --items argument.
+    if not items:
+        for alternative in schema.get('oneOf', []) + schema.get('anyOf', []):
+            alternative = resolveOpenApiSchema(alternative, root_schema)
+            if alternative.get('items') is not None:
+                items = alternative['items']
+                break
 
-    # move properties to top and remove redundant properties key
-    if attr:
-        properties.update(attr['properties'])
-        del properties['attr']
+    if items is not None:
+        properties['items'] = copy.deepcopy(items)
 
-    # https://github.com/mailcow/mailcow-dockerized/blob/master/data/web/api/openapi.yaml#L1024
-    # https://github.com/mailcow/mailcow-dockerized/blob/master/data/web/api/openapi.yaml#L3055
-    # There is a typo in the mailbox update,add properties
-    if 'pasword' in properties.keys():
-        properties.update({'password': properties['pasword']})
-        del properties['pasword']
+    # OpenAPI 3 request bodies commonly contain an attr object (edit calls),
+    # which the CLI exposes as flat command-line attributes. Resolve it before
+    # reading properties because newer mailcow schemas use $ref or allOf.
+    attr = properties.pop('attr', None)
+    if attr is not None:
+        attr = resolveOpenApiSchema(attr, root_schema)
+        properties.update(copy.deepcopy(attr.get('properties', {})))
+
+    # There is a typo in the old mailbox update/add properties.
+    if 'pasword' in properties:
+        properties['password'] = properties.pop('pasword')
 
     return properties
 

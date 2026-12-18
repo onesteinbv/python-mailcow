@@ -55,10 +55,23 @@ def menu(sections=None):
 def build_argument(data, arguments):
     '''Parse endpoints and build arguments accordingly'''
     for argument, values in arguments.items():
-        data_help = values['description'] if 'description' in values else None
-        choices = values['enum'] if 'enum' in values else None
+        data_help = values.get('description')
+        if isinstance(data_help, str):
+            # argparse treats percent signs as interpolation markers in help.
+            data_help = data_help.replace('%', '%%')
+        choices = values.get('enum')
         action = 'store'
         options = [f'--{argument}']
+
+        # OpenAPI 3.1 permits a list of accepted types. Pick the shape useful
+        # to argparse while retaining the other schema metadata.
+        value_type = values.get('type')
+        if isinstance(value_type, list):
+            for candidate in ('boolean', 'array', 'object', 'integer',
+                              'number', 'string'):
+                if candidate in value_type:
+                    values['type'] = candidate
+                    break
 
         # API catches...
         # add/tls-policy-map - "'dane" in enum
@@ -78,6 +91,7 @@ def build_argument(data, arguments):
         # translating types into `actions` and `type`
         if values['type'] in ['bool', 'boolean']:
             action = 'store_true'
+            choices = None
         if values['type'] in ['object', 'array']:
             data_help = f'{data_help}. Can be used multiple times.'
         # would rather use argparse.BooleanOptionalAction action

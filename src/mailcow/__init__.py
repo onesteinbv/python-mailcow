@@ -99,7 +99,8 @@ class MailCow:
 
             arguments.update(getOpenApiParameters(p.get('component')))
             arguments.update(getOpenApiParameters(schema.get('parameters')))
-            arguments.update(getOpenApiProperties(schema.get('schema')))
+            arguments.update(getOpenApiProperties(
+                schema.get('schema'), self.schema))
 
             if section not in endpoints.keys():
                 endpoints.update({section: dict()})
